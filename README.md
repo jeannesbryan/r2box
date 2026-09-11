@@ -67,10 +67,14 @@ v -prod -o build/r2box main.v
 
 ## AppImage Packaging
 
-To distribute as an AppImage, assuming `appimagetool` is available on your host system:
-1. Create an `AppDir/usr/bin` structure and copy the `r2box` binary and `r2box.png` icon.
-2. Create an `AppRun` launcher script and a `r2box.desktop` entry within the AppDir.
-3. Build the binary and generate the image: `ARCH=x86_64 appimagetool AppDir dist/R2Box-0.4.0-x86_64.AppImage`.
+`build.sh` performs the whole packaging pipeline: it formats `main.v` (`v fmt -w`), builds the production binary, checks the dynamic libraries, assembles a fresh `AppDir` (binary, icon, `AppRun`, `.desktop`, `.DirIcon`), smoke-tests `AppRun`, and finally runs `appimagetool`.
+
+```bash
+./build.sh 0.7.0          # version defaults to the release in the script
+```
+
+It requires `v` and `appimagetool` on `PATH` (or `appimagetool` in `~/.local/bin`) — both are set up by the steps above. The resulting image lands in `dist/R2Box-<version>-x86_64.AppImage`.
+
 *(Note: The runtime AppImage does not bundle `xclip`, which must remain installed natively).*
 
 ## Known Limitations
@@ -78,7 +82,8 @@ To distribute as an AppImage, assuming `appimagetool` is available on your host 
 *   Clipboard Paste buttons depend on host `xclip`.
 *   Failed/retry state is not persisted across application restarts.
 *   Cancel cannot interrupt an HTTP request at an arbitrary instruction; it takes effect at cooperative checkpoints.
-*   Copy/move/rename operations are not implemented.
+*   Copy/move/rename read the whole source object into memory in a single request and run on the UI thread, so they are only suitable for small/medium objects. Large-object copy (chunked reads + multipart copy) is not implemented.
+*   A copy/move currently writes the destination with `application/octet-stream` and does not carry over the source `Content-Type`.
 *   Presigned URL generation is not currently exposed in the UI.
 
 ## Project Status

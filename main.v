@@ -4,7 +4,7 @@ import net.s3
 import os
 import ui
 
-const app_version = '0.6.0'
+const app_version = '0.7.0'
 const download_chunk_size = i64(5 * 1024 * 1024)
 const upload_chunk_size = i64(5 * 1024 * 1024)
 const picker_page_size = 18

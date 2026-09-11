@@ -497,15 +497,18 @@ fn main() {
 							),
 						]
 					),
-					ui.column(spacing: 4, children: [
-						app.upload_queue_label,
-						app.upload_progress_label,
-						app.upload_progress,
-						app.download_queue_label,
-						app.download_progress_label,
-						app.download_progress,
-						app.status_label,
-					])]
+					ui.column(
+						spacing:  4
+						children: [
+							app.upload_queue_label,
+							app.upload_progress_label,
+							app.upload_progress,
+							app.download_queue_label,
+							app.download_progress_label,
+							app.download_progress,
+							app.status_label,
+						]
+					)]
 			),
 		]
 	)
@@ -1447,12 +1450,16 @@ fn (mut app App) browse_upload_click(_ &ui.Button) {
 				spacing:  10
 				heights:  [ui.compact, ui.compact, 382.0, ui.compact, ui.compact, ui.compact]
 				children: [ui.label(text: 'Select a local file to upload'),
-					ui.row(spacing: 8, widths: [ui.stretch, ui.compact, ui.compact], children: [
-						app.picker_path_label, ui.button(
-							text:     'Up'
-							on_click: app.file_picker_up_click
-						),
-						ui.button(text: 'Home', on_click: app.file_picker_home_click)]),
+					ui.row(
+						spacing:  8
+						widths:   [ui.stretch, ui.compact, ui.compact]
+						children: [app.picker_path_label,
+							ui.button(
+								text:     'Up'
+								on_click: app.file_picker_up_click
+							),
+							ui.button(text: 'Home', on_click: app.file_picker_home_click)]
+					),
 					app.picker_list,
 					ui.row(
 						spacing:  8
@@ -1462,12 +1469,13 @@ fn (mut app App) browse_upload_click(_ &ui.Button) {
 							ui.button(text: 'Next', on_click: app.file_picker_next_click)]
 					),
 					app.picker_status_label,
-					ui.row(spacing: 8, widths: [ui.stretch, ui.compact,
-						ui.compact], children: [
-						ui.label(text: 'Select a folder to open it, or a file to use it.'),
-						ui.button(text: 'Cancel', on_click: app.file_picker_cancel_click),
-						ui.button(text: 'Open / Select', on_click: app.file_picker_select_click),
-					])]
+					ui.row(
+						spacing:  8
+						widths:   [ui.stretch, ui.compact, ui.compact]
+						children: [ui.label(text: 'Select a folder to open it, or a file to use it.'),
+							ui.button(text: 'Cancel', on_click: app.file_picker_cancel_click),
+							ui.button(text: 'Open / Select', on_click: app.file_picker_select_click)]
+					)]
 			),
 		]
 	)

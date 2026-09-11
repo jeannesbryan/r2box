@@ -7,6 +7,10 @@ import ui
 const app_version = '0.7.0'
 const download_chunk_size = i64(5 * 1024 * 1024)
 const upload_chunk_size = i64(5 * 1024 * 1024)
+// copy_chunk_size bounds the memory a copy/move holds at once. It must stay at
+// or above the S3 multipart minimum part size (5 MiB) because every chunk
+// except the last is uploaded as one part.
+const copy_chunk_size = i64(5 * 1024 * 1024)
 const picker_page_size = 18
 const picker_spacer_id = '__r2box_picker_spacer__'
 
@@ -83,6 +87,52 @@ struct DownloadEvent {
 struct DownloadSelection {
 	key         string
 	destination string
+}
+
+enum CopyEventKind {
+	progress
+	completed
+	failed
+}
+
+struct CopyJob {
+	endpoint      string
+	access_key    string
+	secret_key    string
+	bucket        string
+	src_key       string
+	dst_key       string
+	delete_source bool
+}
+
+struct CopyEvent {
+	kind          CopyEventKind
+	src_key       string
+	dst_key       string
+	copied        i64
+	total         i64
+	delete_source bool
+	// message carries a failure reason, or a warning when a move copied the
+	// object but could not delete the original.
+	message string
+}
+
+struct ListJob {
+	endpoint   string
+	access_key string
+	secret_key string
+	bucket     string
+	prefix     string
+	token      string
+	request_id int
+}
+
+struct ListEvent {
+	request_id    int
+	is_truncated  bool
+	next_token    string
+	error_message string
+	entries       []ObjectEntry
 }
 
 struct PickerEntry {
@@ -181,6 +231,20 @@ mut:
 	download_failed           int
 	download_failed_jobs      []DownloadJob
 
+	copy_events chan CopyEvent
+	copy_active bool
+
+	list_events chan ListEvent
+	// list_request_id guards against stale responses: every dispatch bumps it,
+	// and a reply whose id no longer matches is discarded, so a slow listing can
+	// never overwrite the results of a newer one.
+	list_request_id int
+	list_in_flight  bool
+	// pending_status is applied after the next listing completes. Operations
+	// that refresh the list as their final step (copy, move, ...) set it so
+	// their result message survives the page summary that replaces it.
+	pending_status string
+
 	status       string
 	status_label &ui.Label = unsafe { nil }
 }
@@ -196,6 +260,8 @@ fn main() {
 		upload_cancel:         chan bool{cap: 1}
 		download_events:       chan DownloadEvent{cap: 64}
 		download_cancel:       chan bool{cap: 1}
+		copy_events:           chan CopyEvent{cap: 64}
+		list_events:           chan ListEvent{cap: 16}
 	}
 
 	app.endpoint_box = ui.textbox(
@@ -1158,6 +1224,28 @@ fn (mut app App) poll_transfer_events(_ &ui.Window) {
 			}
 		}
 	}
+	for {
+		select {
+			event := <-app.copy_events {
+				app.apply_copy_event(event)
+				changed = true
+			}
+			else {
+				break
+			}
+		}
+	}
+	for {
+		select {
+			event := <-app.list_events {
+				app.apply_list_event(event)
+				changed = true
+			}
+			else {
+				break
+			}
+		}
+	}
 	if changed { app.window.refresh() }
 }
 
@@ -1675,6 +1763,10 @@ fn (app &App) current_page_token() string {
 }
 
 fn (mut app App) previous_page_click(_ &ui.Button) {
+	if app.list_in_flight {
+		app.set_status('Still loading the current page.')
+		return
+	}
 	if app.page_index <= 0 {
 		app.set_status('Already on the first page.')
 		return
@@ -1686,6 +1778,12 @@ fn (mut app App) previous_page_click(_ &ui.Button) {
 }
 
 fn (mut app App) next_page_click(_ &ui.Button) {
+	// Pagination tokens are produced by the listing worker, so a page change
+	// must wait for the current listing to report its next-page token.
+	if app.list_in_flight {
+		app.set_status('Still loading the current page.')
+		return
+	}
 	if app.next_page_token == '' {
 		app.set_status('No next page.')
 		return
@@ -1837,47 +1935,104 @@ fn (mut app App) refresh_click(_ &ui.Button) {
 	app.refresh_objects()
 }
 
+// refresh_objects dispatches a listing to a background worker and returns
+// immediately. The window therefore keeps repainting while a slow bucket is
+// being listed; the previous synchronous `client.list()` froze the whole UI
+// until the request came back.
+//
+// Every dispatch bumps `list_request_id`, and `apply_list_event` drops replies
+// whose id no longer matches. Without that, a slow listing could land after a
+// newer one (a page change, a navigation, a post-upload refresh) and overwrite
+// it with stale contents.
 fn (mut app App) refresh_objects() {
 	if !app.validate_connection() { return }
 	app.update_path_label()
 	app.update_page_label()
 	app.set_status('Loading page ${app.page_index + 1} of ${browser_path(app.current_prefix)}...')
-	client := app.new_s3_client()
+	app.list_request_id++
+	app.list_in_flight = true
+	job := ListJob{
+		endpoint:   app.endpoint.trim_space()
+		access_key: app.access_key.trim_space()
+		secret_key: app.secret_key
+		bucket:     app.bucket.trim_space()
+		prefix:     app.current_prefix
+		token:      app.current_page_token()
+		request_id: app.list_request_id
+	}
+	spawn list_worker(job, app.list_events)
+}
+
+fn list_worker(job ListJob, events chan ListEvent) {
+	client := s3.new_client(s3.Credentials{
+		endpoint:          job.endpoint
+		access_key_id:     job.access_key
+		secret_access_key: job.secret_key
+		region:            'auto'
+		bucket:            job.bucket
+	})
 	result := client.list(s3.ListOptions{
-		prefix:             app.current_prefix
-		continuation_token: app.current_page_token()
+		prefix:             job.prefix
+		continuation_token: job.token
 		delimiter:          '/'
 		max_keys:           1000
 	}) or {
-		app.set_status('R2 error: ${err.msg()}')
+		events <- ListEvent{
+			request_id:    job.request_id
+			error_message: err.msg()
+		}
 		return
 	}
-	app.next_page_token = if result.is_truncated { result.next_continuation_token } else { '' }
-	app.all_objects.clear()
+	mut entries := []ObjectEntry{}
 	for common in result.common_prefixes {
-		name := relative_browser_name(common.prefix, app.current_prefix)
-		app.all_objects << ObjectEntry{
+		name := relative_browser_name(common.prefix, job.prefix)
+		entries << ObjectEntry{
 			key:     common.prefix
 			display: '[DIR] ${name}'
 			is_dir:  true
 		}
 	}
 	for object in result.objects {
-		if app.current_prefix != '' && object.key == app.current_prefix { continue
+		if job.prefix != '' && object.key == job.prefix { continue
 		 }
-		mut name := relative_browser_name(object.key, app.current_prefix)
+		mut name := relative_browser_name(object.key, job.prefix)
 		if name == '' { name = object.key }
-		app.all_objects << ObjectEntry{
+		entries << ObjectEntry{
 			key:     object.key
 			display: '${name}    ${object.size} bytes    ${object.last_modified}'
 			is_dir:  false
 		}
 	}
+	events <- ListEvent{
+		request_id:   job.request_id
+		entries:      entries
+		is_truncated: result.is_truncated
+		next_token:   if result.is_truncated { result.next_continuation_token } else { '' }
+	}
+}
+
+fn (mut app App) apply_list_event(event ListEvent) {
+	if event.request_id != app.list_request_id {
+		// A newer listing was dispatched while this one was in flight; its
+		// contents are stale, so discard the reply entirely.
+		return
+	}
+	app.list_in_flight = false
+	if event.error_message != '' {
+		app.set_status('R2 error: ${event.error_message}')
+		return
+	}
+	app.next_page_token = event.next_token
+	app.all_objects = event.entries.clone()
 	app.render_object_list()
-	if result.is_truncated {
+	if event.is_truncated {
 		app.set_status('Page ${app.page_index + 1}: ${app.all_objects.len} item(s) in ${browser_path(app.current_prefix)}. Next page available.')
 	} else {
 		app.set_status('Page ${app.page_index + 1}: ${app.all_objects.len} item(s) in ${browser_path(app.current_prefix)}.')
+	}
+	if app.pending_status != '' {
+		app.set_status(app.pending_status)
+		app.pending_status = ''
 	}
 }
 
@@ -2329,43 +2484,18 @@ fn (mut app App) download_click(_ &ui.Button) {
 
 fn (mut app App) copy_click(_ &ui.Button) {
 	if !app.validate_connection() { return }
-
-	src := app.object_key.trim_space()
-	dst := app.dest_key.trim_space()
-
-	if src == '' {
-		app.set_status('Error: source key is empty.')
-		return
-	}
-	if dst == '' {
-		app.set_status('Error: target key is empty.')
-		return
-	}
-	if src == dst {
-		app.set_status('Error: source and target are identical.')
-		return
-	}
-
-	app.set_status('Copying ${src} to ${dst}...')
-	client := app.new_s3_client()
-
-	data := client.get(src, s3.GetOptions{}) or {
-		app.set_status('Copy failed (read): ${err.msg()}')
-		return
-	}
-	client.put(dst, data, s3.PutOptions{ content_type: 'application/octet-stream' }) or {
-		app.set_status('Copy failed (write): ${err.msg()}')
-		return
-	}
-
-	app.dest_key_box.set_text('')
-	app.refresh_objects()
-	app.set_status('Successfully copied to ${dst}')
+	app.dispatch_copy(false)
 }
 
 fn (mut app App) move_click(_ &ui.Button) {
 	if !app.validate_connection() { return }
+	app.dispatch_copy(true)
+}
 
+// dispatch_copy validates a copy/move request and hands it to a background
+// worker. It performs no network I/O itself, so clicking Copy or Move returns
+// immediately and the window keeps repainting during the transfer.
+fn (mut app App) dispatch_copy(delete_source bool) {
 	src := app.object_key.trim_space()
 	dst := app.dest_key.trim_space()
 
@@ -2381,30 +2511,201 @@ fn (mut app App) move_click(_ &ui.Button) {
 		app.set_status('Error: source and target are identical.')
 		return
 	}
-
-	app.set_status('Moving/Renaming ${src} to ${dst}...')
-	client := app.new_s3_client()
-
-	data := client.get(src, s3.GetOptions{}) or {
-		app.set_status('Move failed (read): ${err.msg()}')
-		return
-	}
-	client.put(dst, data, s3.PutOptions{ content_type: 'application/octet-stream' }) or {
-		app.set_status('Move failed (write): ${err.msg()}')
+	if app.copy_active {
+		app.set_status('A copy/move is already in progress.')
 		return
 	}
 
-	client.delete(src) or {
-		app.set_status('Move warning: Copied successfully, but failed to delete original: ${err.msg()}')
-		app.refresh_objects()
+	app.copy_active = true
+	if delete_source {
+		app.set_status('Moving/Renaming ${src} to ${dst}...')
+	} else {
+		app.set_status('Copying ${src} to ${dst}...')
+	}
+	job := CopyJob{
+		endpoint:      app.endpoint.trim_space()
+		access_key:    app.access_key.trim_space()
+		secret_key:    app.secret_key
+		bucket:        app.bucket.trim_space()
+		src_key:       src
+		dst_key:       dst
+		delete_source: delete_source
+	}
+	spawn copy_worker(job, app.copy_events)
+}
+
+// copy_object streams the source object to the destination in bounded chunks:
+// a ranged GET of at most `copy_chunk_size`, immediately handed to the next
+// multipart part. Peak memory is a small multiple of one chunk instead of
+// 2-3x the whole object, which is what previously let a large copy exhaust RAM
+// (and OOM the process) on a 4 GiB machine.
+//
+// Returns an error message on failure ('' on success) so the caller has a
+// single place to emit the terminal event.
+fn copy_object(client s3.Client, job CopyJob, total i64, content_type string, events chan CopyEvent) string {
+	opts := s3.PutOptions{
+		content_type: content_type
+	}
+
+	if total <= copy_chunk_size {
+		data := client.get(job.src_key, s3.GetOptions{}) or { return 'read failed: ${err.msg()}' }
+		client.put(job.dst_key, data, opts) or { return 'write failed: ${err.msg()}' }
+		return ''
+	}
+
+	mut uploader := client.start_multipart(job.dst_key, opts) or {
+		return 'cannot start multipart upload: ${err.msg()}'
+	}
+	mut offset := i64(0)
+	for offset < total {
+		want := if offset + copy_chunk_size > total {
+			int(total - offset)
+		} else {
+			int(copy_chunk_size)
+		}
+		range_header := 'bytes=${offset}-${offset + i64(want) - 1}'
+		chunk := client.get(job.src_key, s3.GetOptions{
+			range: range_header
+		}) or {
+			uploader.abort() or {}
+			return 'read failed at offset ${offset}: ${err.msg()}'
+		}
+		if chunk.len == 0 {
+			uploader.abort() or {}
+			return 'unexpected end of source object at offset ${offset}'
+		}
+		if chunk.len > want {
+			// A compliant server answers a ranged GET with 206 and at most
+			// `want` bytes. Anything larger means the Range header was ignored
+			// and the whole object came back: uploading it as one part would
+			// both duplicate data and defeat the memory bound, so fail closed.
+			uploader.abort() or {}
+			return 'server ignored the range request at offset ${offset} (asked for ${want} bytes, got ${chunk.len})'
+		}
+		uploader.upload(chunk) or {
+			uploader.abort() or {}
+			return 'write failed at offset ${offset}: ${err.msg()}'
+		}
+		offset += i64(chunk.len)
+		// Report after each accepted part so the status line advances during a
+		// long copy instead of sitting at 0% until it finishes.
+		events <- CopyEvent{
+			kind:          .progress
+			src_key:       job.src_key
+			dst_key:       job.dst_key
+			copied:        offset
+			total:         total
+			delete_source: job.delete_source
+		}
+	}
+	uploader.complete() or {
+		uploader.abort() or {}
+		return 'cannot finalize multipart copy: ${err.msg()}'
+	}
+	return ''
+}
+
+fn copy_worker(job CopyJob, events chan CopyEvent) {
+	client := s3.new_client(s3.Credentials{
+		endpoint:          job.endpoint
+		access_key_id:     job.access_key
+		secret_access_key: job.secret_key
+		region:            'auto'
+		bucket:            job.bucket
+	})
+	meta := client.stat(job.src_key) or {
+		events <- CopyEvent{
+			kind:    .failed
+			src_key: job.src_key
+			dst_key: job.dst_key
+			message: 'cannot read source metadata: ${err.msg()}'
+		}
+		return
+	}
+	total := meta.size
+	// Preserve the source Content-Type so a copied image/audio object does not
+	// silently degrade into application/octet-stream.
+	content_type := if meta.content_type.trim_space() == '' {
+		'application/octet-stream'
+	} else {
+		meta.content_type.trim_space()
+	}
+
+	// Emit an immediate 0% so the status line reflects the transfer straight
+	// away; per-chunk progress follows from copy_object.
+	if total > copy_chunk_size {
+		events <- CopyEvent{
+			kind:          .progress
+			src_key:       job.src_key
+			dst_key:       job.dst_key
+			copied:        0
+			total:         total
+			delete_source: job.delete_source
+		}
+	}
+
+	copy_error := copy_object(client, job, total, content_type, events)
+	if copy_error != '' {
+		events <- CopyEvent{
+			kind:    .failed
+			src_key: job.src_key
+			dst_key: job.dst_key
+			total:   total
+			message: copy_error
+		}
 		return
 	}
 
-	app.object_key_box.set_text('')
-	app.dest_key_box.set_text('')
-	app.object_details_label.set_text('Object details\nSelect an object to view details.')
-	app.refresh_objects()
-	app.set_status('Successfully moved/renamed to ${dst}')
+	mut warning := ''
+	if job.delete_source {
+		client.delete(job.src_key) or {
+			warning = 'Copied successfully, but failed to delete original: ${err.msg()}'
+		}
+	}
+	events <- CopyEvent{
+		kind:          .completed
+		src_key:       job.src_key
+		dst_key:       job.dst_key
+		copied:        total
+		total:         total
+		delete_source: job.delete_source
+		message:       warning
+	}
+}
+
+fn (mut app App) apply_copy_event(event CopyEvent) {
+	match event.kind {
+		.progress {
+			percent := progress_percent(event.copied, event.total)
+			verb := if event.delete_source { 'Moving' } else { 'Copying' }
+			app.set_status('${verb} ${event.src_key} — ${percent}% (${mib_text(event.copied)} / ${mib_text(event.total)})')
+		}
+		.completed {
+			app.copy_active = false
+			app.dest_key_box.set_text('')
+			if event.delete_source {
+				app.object_key_box.set_text('')
+				app.object_details_label.set_text('Object details\nSelect an object to view details.')
+			}
+			app.pending_status = if event.message != '' {
+				'Move warning: ${event.message}'
+			} else if event.delete_source {
+				'Successfully moved/renamed to ${event.dst_key}'
+			} else {
+				'Successfully copied to ${event.dst_key}'
+			}
+			app.refresh_objects()
+		}
+		.failed {
+			app.copy_active = false
+			app.pending_status = if event.delete_source {
+				'Move failed: ${event.message}'
+			} else {
+				'Copy failed: ${event.message}'
+			}
+			app.refresh_objects()
+		}
+	}
 }
 
 fn (mut app App) delete_click(_ &ui.Button) {
@@ -2428,6 +2729,6 @@ fn (mut app App) delete_click(_ &ui.Button) {
 	app.object_key_box.set_text('')
 	app.object_details_label.set_text('Object details\nSelect an object to view details.')
 	app.reset_pagination()
+	app.pending_status = 'Deleted: ${key}'
 	app.refresh_objects()
-	app.set_status('Deleted: ${key}')
 }

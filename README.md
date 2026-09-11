@@ -82,8 +82,9 @@ It requires `v` and `appimagetool` on `PATH` (or `appimagetool` in `~/.local/bin
 *   Clipboard Paste buttons depend on host `xclip`.
 *   Failed/retry state is not persisted across application restarts.
 *   Cancel cannot interrupt an HTTP request at an arbitrary instruction; it takes effect at cooperative checkpoints.
-*   Copy/move/rename read the whole source object into memory in a single request and run on the UI thread, so they are only suitable for small/medium objects. Large-object copy (chunked reads + multipart copy) is not implemented.
-*   A copy/move currently writes the destination with `application/octet-stream` and does not carry over the source `Content-Type`.
+*   Copy/move stream in bounded 5 MiB chunks through a multipart upload, so they are no longer limited by available RAM; they still have no Cancel button and no progress bar (progress is reported in the status line).
+*   Delete is still performed synchronously on the UI thread, so a very slow network can briefly freeze the window during a delete.
+*   Listing a bucket happens in the background; if it fails, the previously loaded page stays on screen and the error is reported in the status line.
 *   Presigned URL generation is not currently exposed in the UI.
 
 ## Project Status

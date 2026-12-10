@@ -1,30 +1,44 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-0.7.0}"
+VERSION="${1:-0.8.0}"
 ARCH="${ARCH:-x86_64}"
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 
 BUILD_DIR="$ROOT/build"
 DIST_DIR="$ROOT/dist"
 APPDIR="$ROOT/AppDir"
+DEPS_DIR="$ROOT/.deps"
+UI_DIR="$DEPS_DIR/ui"
 
 BIN="$BUILD_DIR/r2box"
 ICON="$ROOT/r2box.png"
 
-if ! command -v v >/dev/null 2>&1; then
-  echo "ERROR: V compiler not found in PATH." >&2
-  exit 1
-fi
+# The pinned, tested toolchain. Both values are part of the release contract:
+# ui-old is the only branch compatible with this app, and the patch below is
+# written against exactly this revision of the V compiler's gg/fontstash.
+UI_BASE_COMMIT="4f9625ff995e539ee570f2523908f46b82a92582"
+UI_PATCH="$ROOT/patches/ui-0.5.3.patch"
+V_EXPECTED="V 0.5.3"
 
-if [[ ! -f "$ROOT/main.v" ]]; then
-  echo "ERROR: main.v not found in $ROOT" >&2
+fail() {
+  echo "ERROR: $*" >&2
   exit 1
-fi
+}
 
-if [[ ! -f "$ICON" ]]; then
-  echo "ERROR: r2box.png not found in $ROOT" >&2
-  exit 1
+command -v v >/dev/null 2>&1 || fail "V compiler not found in PATH."
+command -v git >/dev/null 2>&1 || fail "git not found in PATH (needed for 'v install --locked' and 'git apply')."
+[[ -f "$ROOT/main.v" ]] || fail "main.v not found in $ROOT"
+[[ -f "$ICON" ]] || fail "r2box.png not found in $ROOT"
+[[ -f "$UI_PATCH" ]] || fail "patches/ui-0.5.3.patch not found in $ROOT"
+
+V_VERSION="$(v version 2>&1 | head -1)"
+if [[ "$V_VERSION" != "$V_EXPECTED"* ]]; then
+  if [[ "${ALLOW_V_MISMATCH:-0}" == "1" ]]; then
+    echo "WARNING: V is '${V_VERSION}', expected '${V_EXPECTED}' (continuing: ALLOW_V_MISMATCH=1)" >&2
+  else
+    fail "V is '${V_VERSION}', expected '${V_EXPECTED}'. The ui patch targets that exact compiler; set ALLOW_V_MISMATCH=1 to override."
+  fi
 fi
 
 APPIMAGETOOL=""
@@ -33,23 +47,51 @@ if command -v appimagetool >/dev/null 2>&1; then
 elif [[ -x "$HOME/.local/bin/appimagetool" ]]; then
   APPIMAGETOOL="$HOME/.local/bin/appimagetool"
 else
-  echo "ERROR: appimagetool not found." >&2
-  echo "Expected either appimagetool in PATH or ~/.local/bin/appimagetool" >&2
-  exit 1
+  fail "appimagetool not found (expected on PATH or at ~/.local/bin/appimagetool)."
 fi
+
+echo "==> Resolving pinned ui@${UI_BASE_COMMIT:0:8} into .deps (global ~/.vmodules is never touched)"
+rm -rf "$DEPS_DIR"
+mkdir -p "$DEPS_DIR"
+if ! VMODULES="$DEPS_DIR" v install --locked; then
+  fail "'v install --locked' failed; .deps/ui is not usable, refusing to continue."
+fi
+
+[[ -d "$UI_DIR/.git" ]] || fail ".deps/ui is not a git checkout; refusing to patch."
+
+INSTALLED_COMMIT="$(git -C "$UI_DIR" rev-parse HEAD 2>/dev/null || true)"
+if [[ "$INSTALLED_COMMIT" != "$UI_BASE_COMMIT" ]]; then
+  fail ".deps/ui is at '${INSTALLED_COMMIT:-unknown}', expected '$UI_BASE_COMMIT'. Refusing to apply the patch to a different revision."
+fi
+
+if [[ -n "$(git -C "$UI_DIR" status --porcelain)" ]]; then
+  fail ".deps/ui has local modifications right after install; refusing to patch on top of unknown state."
+fi
+
+echo "==> Applying patches/ui-0.5.3.patch"
+if ! git -C "$UI_DIR" apply --check "$UI_PATCH"; then
+  fail "patch does not apply cleanly to $UI_BASE_COMMIT; refusing a partial patch."
+fi
+if ! git -C "$UI_DIR" apply "$UI_PATCH"; then
+  fail "patch application failed after a successful --check; aborting."
+fi
+
+PATCH_SHA="$(sha256sum "$UI_PATCH" | cut -d' ' -f1)"
 
 echo "==> Formatting main.v"
 v fmt -w "$ROOT/main.v"
 
-echo "==> Building production binary"
+echo "==> Building production binary against patched ui"
 mkdir -p "$BUILD_DIR" "$DIST_DIR"
-v -prod -o "$BIN" "$ROOT/main.v"
+if ! VMODULES="$DEPS_DIR" v -prod -o "$BIN" "$ROOT/main.v"; then
+  fail "production build failed."
+fi
+[[ -x "$BIN" ]] || fail "production build produced no binary at $BIN"
 
 echo "==> Checking dynamic libraries"
 if ldd "$BIN" | grep -q "not found"; then
-  echo "ERROR: missing runtime libraries:" >&2
   ldd "$BIN" | grep "not found" >&2
-  exit 1
+  fail "missing runtime libraries (see above)."
 fi
 
 echo "==> Creating fresh AppDir"
@@ -82,7 +124,6 @@ Categories=Network;Utility;
 EOF
 
 cp "$APPDIR/r2box.desktop" "$APPDIR/usr/share/applications/r2box.desktop"
-
 ln -sfn r2box.png "$APPDIR/.DirIcon"
 
 echo "==> Testing AppRun"
@@ -95,22 +136,45 @@ if kill -0 "$TEST_PID" 2>/dev/null; then
   wait "$TEST_PID" 2>/dev/null || true
   echo "AppRun started successfully."
 else
-  wait "$TEST_PID" || {
-    echo "ERROR: AppRun exited with an error." >&2
-    exit 1
-  }
+  wait "$TEST_PID" || fail "AppRun exited with an error."
 fi
+
+R2BOX_COMMIT="unknown"
+if [[ -d "$ROOT/.git" ]]; then
+  R2BOX_COMMIT="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
+  if [[ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]]; then
+    R2BOX_COMMIT="${R2BOX_COMMIT}+dirty"
+  fi
+fi
+
+echo "==> Writing build provenance"
+{
+  echo "r2box version: ${VERSION}"
+  echo "architecture: ${ARCH}"
+  echo "built (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "V compiler: ${V_VERSION}"
+  echo "vlang/ui base commit: ${UI_BASE_COMMIT}"
+  echo "vlang/ui patch: patches/ui-0.5.3.patch sha256=${PATCH_SHA}"
+  while IFS= read -r patched; do
+    [[ -z "$patched" ]] && continue
+    echo "vlang/ui patched file: ${patched} sha256=$(sha256sum "$UI_DIR/$patched" | cut -d' ' -f1)"
+  done < <(grep '^+++ b/' "$UI_PATCH" | sed 's#^+++ b/##')
+  echo "r2box git revision: ${R2BOX_COMMIT}"
+} > "$APPDIR/BUILD-INFO.txt"
+cp "$APPDIR/BUILD-INFO.txt" "$DIST_DIR/BUILD-INFO-${VERSION}.txt"
+cat "$APPDIR/BUILD-INFO.txt"
 
 OUTPUT="$DIST_DIR/R2Box-${VERSION}-${ARCH}.AppImage"
 
 echo "==> Building AppImage"
-ARCH="$ARCH" "$APPIMAGETOOL" "$APPDIR" "$OUTPUT"
+ARCH="$ARCH" "$APPIMAGETOOL" "$APPDIR" "$OUTPUT" || fail "appimagetool failed."
 
 chmod +x "$OUTPUT"
 
 echo
 echo "DONE"
 echo "AppImage: $OUTPUT"
+echo "sha256:   $(sha256sum "$OUTPUT" | cut -d' ' -f1)"
 echo
 echo "Run:"
 echo "  \"$OUTPUT\""

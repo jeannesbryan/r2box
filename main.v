@@ -4,7 +4,7 @@ import net.s3
 import os
 import ui
 
-const app_version = '0.7.0'
+const app_version = '0.8.0'
 const download_chunk_size = i64(5 * 1024 * 1024)
 const upload_chunk_size = i64(5 * 1024 * 1024)
 // copy_chunk_size bounds the memory a copy/move holds at once. It must stay at
@@ -393,49 +393,47 @@ fn main() {
 									ui.row(
 										spacing:  8
 										widths:   [ui.stretch, ui.compact]
-										children: [app.endpoint_box,
-											ui.button(
-												text:     'Paste'
-												on_click: app.paste_endpoint_click
-											)]
+										children: [app.endpoint_box, ui.button(
+											text:     'Paste'
+											on_click: app.paste_endpoint_click
+										)]
 									),
 									ui.row(
 										spacing:  8
 										widths:   [ui.stretch, ui.compact]
-										children: [app.access_key_box,
-											ui.button(
-												text:     'Paste'
-												on_click: app.paste_access_key_click
-											)]
+										children: [app.access_key_box, ui.button(
+											text:     'Paste'
+											on_click: app.paste_access_key_click
+										)]
 									),
 									ui.row(
 										spacing:  8
 										widths:   [ui.stretch, ui.compact]
-										children: [app.secret_key_box,
-											ui.button(
-												text:     'Paste'
-												on_click: app.paste_secret_key_click
-											)]
+										children: [app.secret_key_box, ui.button(
+											text:     'Paste'
+											on_click: app.paste_secret_key_click
+										)]
 									),
 									ui.row(
 										spacing:  8
 										widths:   [ui.stretch, ui.compact]
-										children: [app.bucket_box,
-											ui.button(
-												text:     'Paste'
-												on_click: app.paste_bucket_click
-											)]
+										children: [app.bucket_box, ui.button(
+											text:     'Paste'
+											on_click: app.paste_bucket_click
+										)]
 									),
-									ui.button(text: 'Connect / Refresh', on_click: app.refresh_click),
+									ui.button(
+										text:     'Connect / Refresh'
+										on_click: app.refresh_click
+									),
 									ui.label(text: 'Object actions'),
 									ui.row(
 										spacing:  8
 										widths:   [ui.stretch, ui.compact]
-										children: [app.object_key_box,
-											ui.button(
-												text:     'Paste'
-												on_click: app.paste_object_key_click
-											)]
+										children: [app.object_key_box, ui.button(
+											text:     'Paste'
+											on_click: app.paste_object_key_click
+										)]
 									),
 									ui.row(
 										spacing:  8
@@ -450,12 +448,10 @@ fn main() {
 									ui.row(
 										spacing:  8
 										widths:   [ui.stretch, ui.compact, ui.compact, ui.compact]
-										children: [app.upload_path_box,
-											ui.button(
-												text:     'Browse'
-												on_click: app.browse_upload_click
-											),
-											ui.button(text: 'Upload', on_click: app.upload_click),
+										children: [app.upload_path_box, ui.button(
+											text:     'Browse'
+											on_click: app.browse_upload_click
+										), ui.button(text: 'Upload', on_click: app.upload_click),
 											ui.button(
 												text:     'Cancel'
 												on_click: app.cancel_upload_click
@@ -464,24 +460,21 @@ fn main() {
 									ui.row(
 										spacing:  8
 										widths:   [ui.stretch, ui.compact, ui.compact]
-										children: [app.upload_selection_label,
-											ui.button(
-												text:     'Clear staged'
-												on_click: app.clear_staged_uploads_click
-											),
-											ui.button(
-												text:     'Retry failed'
-												on_click: app.retry_failed_uploads_click
-											)]
+										children: [app.upload_selection_label, ui.button(
+											text:     'Clear staged'
+											on_click: app.clear_staged_uploads_click
+										), ui.button(
+											text:     'Retry failed'
+											on_click: app.retry_failed_uploads_click
+										)]
 									),
 									ui.row(
 										spacing:  8
 										widths:   [ui.stretch, ui.compact]
-										children: [app.download_to_box,
-											ui.button(
-												text:     'Paste'
-												on_click: app.paste_download_to_click
-											)]
+										children: [app.download_to_box, ui.button(
+											text:     'Paste'
+											on_click: app.paste_download_to_click
+										)]
 									),
 									ui.row(
 										spacing:  8
@@ -491,8 +484,7 @@ fn main() {
 											ui.button(
 												text:     'Clear'
 												on_click: app.clear_staged_downloads_click
-											),
-											ui.button(
+											), ui.button(
 												text:     'Retry failed'
 												on_click: app.retry_failed_downloads_click
 											)]
@@ -500,21 +492,21 @@ fn main() {
 									ui.row(
 										spacing:  8
 										widths:   [ui.stretch, ui.compact, ui.compact]
-										children: [ui.label(text: 'Download queue actions'),
-											ui.button(text: 'Download', on_click: app.download_click),
-											ui.button(
-												text:     'Cancel'
-												on_click: app.cancel_download_click
-											)]
+										children: [ui.label(text: 'Download queue actions'), ui.button(
+											text:     'Download'
+											on_click: app.download_click
+										), ui.button(
+											text:     'Cancel'
+											on_click: app.cancel_download_click
+										)]
 									),
 									ui.row(
 										spacing:  8
 										widths:   [ui.stretch, ui.compact]
-										children: [app.delete_box,
-											ui.button(
-												text:     'Delete object'
-												on_click: app.delete_click
-											)]
+										children: [app.delete_box, ui.button(
+											text:     'Delete object'
+											on_click: app.delete_click
+										)]
 									),
 								]
 							),
@@ -550,20 +542,17 @@ fn main() {
 									ui.row(
 										spacing:  8
 										widths:   [ui.stretch, ui.compact, ui.compact]
-										children: [app.page_label,
-											ui.button(
-												text:     'Previous'
-												on_click: app.previous_page_click
-											),
-											ui.button(text: 'Next', on_click: app.next_page_click)]
+										children: [app.page_label, ui.button(
+											text:     'Previous'
+											on_click: app.previous_page_click
+										), ui.button(text: 'Next', on_click: app.next_page_click)]
 									),
 									app.objects_box,
 									app.object_details_label,
 								]
 							),
 						]
-					),
-					ui.column(
+					), ui.column(
 						spacing:  4
 						children: [
 							app.upload_queue_label,
@@ -587,7 +576,8 @@ fn cancel_requested(cancel chan bool) bool {
 		_ := <-cancel {
 			requested = true
 		}
-		else {}
+		else {
+		}
 	}
 	return requested
 }
@@ -702,8 +692,10 @@ fn (mut app App) cancel_upload_click(_ &ui.Button) {
 	}
 	app.upload_cancel_requested = true
 	select {
-		app.upload_cancel <- true {}
-		else {}
+		app.upload_cancel <- true {
+		}
+		else {
+		}
 	}
 	app.upload_progress_label.set_text('Upload: cancel requested...')
 	app.set_status('Cancel requested. Waiting for the current upload request/chunk to stop.')
@@ -1021,8 +1013,10 @@ fn (mut app App) cancel_download_click(_ &ui.Button) {
 	}
 	app.download_cancel_requested = true
 	select {
-		app.download_cancel <- true {}
-		else {}
+		app.download_cancel <- true {
+		}
+		else {
+		}
 	}
 	app.download_progress_label.set_text('Download: cancel requested...')
 	app.set_status('Cancel requested. Waiting for the current download chunk/request to stop.')
@@ -1250,7 +1244,7 @@ fn (mut app App) poll_transfer_events(_ &ui.Window) {
 }
 
 fn read_clipboard() string {
-	result := os.execute('xclip -selection clipboard -o')
+	result := os.exec(['xclip', '-selection', 'clipboard', '-o'])
 	if result.exit_code != 0 { return '' }
 	return result.output.trim_space()
 }
@@ -1537,33 +1531,26 @@ fn (mut app App) browse_upload_click(_ &ui.Button) {
 				margin:   ui.Margin{18, 18, 18, 18}
 				spacing:  10
 				heights:  [ui.compact, ui.compact, 382.0, ui.compact, ui.compact, ui.compact]
-				children: [ui.label(text: 'Select a local file to upload'),
-					ui.row(
-						spacing:  8
-						widths:   [ui.stretch, ui.compact, ui.compact]
-						children: [app.picker_path_label,
-							ui.button(
-								text:     'Up'
-								on_click: app.file_picker_up_click
-							),
-							ui.button(text: 'Home', on_click: app.file_picker_home_click)]
-					),
-					app.picker_list,
-					ui.row(
-						spacing:  8
-						widths:   [ui.stretch, ui.compact, ui.compact]
-						children: [app.picker_page_label,
-							ui.button(text: 'Previous', on_click: app.file_picker_previous_click),
-							ui.button(text: 'Next', on_click: app.file_picker_next_click)]
-					),
-					app.picker_status_label,
-					ui.row(
-						spacing:  8
-						widths:   [ui.stretch, ui.compact, ui.compact]
-						children: [ui.label(text: 'Select a folder to open it, or a file to use it.'),
-							ui.button(text: 'Cancel', on_click: app.file_picker_cancel_click),
-							ui.button(text: 'Open / Select', on_click: app.file_picker_select_click)]
-					)]
+				children: [ui.label(text: 'Select a local file to upload'), ui.row(
+					spacing:  8
+					widths:   [ui.stretch, ui.compact, ui.compact]
+					children: [app.picker_path_label, ui.button(
+						text:     'Up'
+						on_click: app.file_picker_up_click
+					), ui.button(text: 'Home', on_click: app.file_picker_home_click)]
+				), app.picker_list, ui.row(
+					spacing:  8
+					widths:   [ui.stretch, ui.compact, ui.compact]
+					children: [app.picker_page_label,
+						ui.button(text: 'Previous', on_click: app.file_picker_previous_click),
+						ui.button(text: 'Next', on_click: app.file_picker_next_click)]
+				), app.picker_status_label, ui.row(
+					spacing:  8
+					widths:   [ui.stretch, ui.compact, ui.compact]
+					children: [ui.label(text: 'Select a folder to open it, or a file to use it.'),
+						ui.button(text: 'Cancel', on_click: app.file_picker_cancel_click),
+						ui.button(text: 'Open / Select', on_click: app.file_picker_select_click)]
+				)]
 			),
 		]
 	)
@@ -1702,8 +1689,9 @@ fn user_download_dir() string {
 		content := os.read_file(user_dirs_file) or { '' }
 		for raw_line in content.split_into_lines() {
 			line := raw_line.trim_space()
-			if !line.starts_with('XDG_DOWNLOAD_DIR=') { continue
-			 }
+			if !line.starts_with('XDG_DOWNLOAD_DIR=') {
+				continue
+			}
 			mut value := line.all_after('=').trim_space()
 			if value.starts_with('"') && value.ends_with('"') && value.len >= 2 {
 				value = value[1..value.len - 1]
@@ -1805,8 +1793,9 @@ fn (mut app App) render_object_list() {
 	needle := app.object_filter.trim_space().to_lower()
 	mut shown := 0
 	for entry in app.all_objects {
-		if needle != '' && !entry.key.to_lower().contains(needle) && !entry.display.to_lower().contains(needle) { continue
-		 }
+		if needle != '' && !entry.key.to_lower().contains(needle) && !entry.display.to_lower().contains(needle) {
+			continue
+		}
 		id := if entry.is_dir { 'dir:${entry.key}' } else { 'obj:${entry.key}' }
 		app.objects_box.add_item(id, entry.display)
 		shown++
@@ -1914,8 +1903,10 @@ fn (mut app App) object_selected(list &ui.ListBox) {
 		// "Loading metadata..." forever. The upload/download workers already
 		// recreate their cancel channel per job; this brings details in line.
 		select {
-			app.object_details_cancel <- true {}
-			else {}
+			app.object_details_cancel <- true {
+			}
+			else {
+			}
 		}
 		app.object_details_cancel = chan bool{cap: 1}
 
@@ -1993,8 +1984,9 @@ fn list_worker(job ListJob, events chan ListEvent) {
 		}
 	}
 	for object in result.objects {
-		if job.prefix != '' && object.key == job.prefix { continue
-		 }
+		if job.prefix != '' && object.key == job.prefix {
+			continue
+		}
 		mut name := relative_browser_name(object.key, job.prefix)
 		if name == '' { name = object.key }
 		entries << ObjectEntry{

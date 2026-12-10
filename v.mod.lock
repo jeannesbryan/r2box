@@ -1,0 +1,12 @@
+{
+    "version": 1,
+    "modules": {
+        "ui": {
+            "requested": "ui@4f9625ff995e539ee570f2523908f46b82a92582",
+            "resolved": "4f9625ff995e539ee570f2523908f46b82a92582",
+            "revision": "4f9625ff995e539ee570f2523908f46b82a92582",
+            "url": "https://github.com/vlang/ui",
+            "hash": "877f9c56d983800bbfd5a7f1c482f03b000b047596aa0da1eca720faf81e31ee"
+        }
+    }
+}

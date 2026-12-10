@@ -21,8 +21,29 @@ R2Box focuses on a small desktop workflow: connect, browse, upload, download, in
 R2Box may work elsewhere, but other distributions, architectures, Wayland sessions, and desktop environments are not currently claimed as supported targets.
 
 **Development environment is intentionally pinned:**
-*   **V:** 0.5.2 (Do not run `v up` if you want to reproduce the tested build).
-*   **V UI:** Revision `2f6fd14e67cf3da8cae1dff162493b762ffc8289`.
+*   **V:** 0.5.3 (Do not run `v up` if you want to reproduce the tested build).
+*   **V UI:** the `ui-old` branch at revision `4f9625ff995e539ee570f2523908f46b82a92582`. The `ui` module on the default branch of `github.com/vlang/ui` is a different, declarative framework and is not compatible with R2Box.
+
+The pin is declared in `v.mod` (`dependencies: ['ui@4f9625f...']`) and in `v.mod.lock`.
+
+### The ui patch (why the pin alone is not enough)
+
+`ui-old@4f9625f` compiles against V 0.5.3 but does not run against it. In V 0.5.3 the
+promoted-method call `gui.dd.run()` on an embedded struct inside a sum-type payload is
+lowered to a compound literal, so sokol initialises a temporary copy: `gg.Context.ft`
+stays nil and the first `add_font` call crashes with `invalid memory access`. The same
+crash happens in the toolkit's own `examples/calculator.v`, so it is not caused by R2Box.
+
+`patches/ui-0.5.3.patch` carries the three-line fix: one call site now goes through
+`gui.gg` (the real object) instead of the embedded copy, and two `usize(...)` casts in
+`extra_draw.v` become `uint(...)` so the tree is clean for `-prod`. The base commit,
+the patch hash, and the hash of every patched file are recorded in `BUILD-INFO.txt`.
+
+> [!IMPORTANT]
+> Order matters: restore the pinned revision with `v install --locked` **first**, then
+> apply the patch. `v.mod.lock` hashes refer to the pristine checkout, so `v install
+> --locked` refuses to run against an already patched tree ("uncommitted changes").
+> `build.sh` does both, in that order, into `.deps/`.
 
 ## File Picker & Queue Behavior
 
@@ -38,22 +59,34 @@ sudo apt install -y git build-essential make libxi-dev libxcursor-dev mesa-commo
 ```
 *(Note: `xclip` is currently required for explicit clipboard Paste buttons on X11).*
 
-### 2. Install Pinned V & V UI
+### 2. Install Pinned V
 ```bash
-# Install V 0.5.2
 mkdir -p ~/.local/opt ~/.local/bin
 git clone https://github.com/vlang/v ~/.local/opt/v
 cd ~/.local/opt/v
-git checkout 0.5.2
+git checkout 0.5.3
 make
 ln -sf ~/.local/opt/v/v ~/.local/bin/v
 export PATH="$HOME/.local/bin:$PATH"
+```
 
-# Install V UI pinned revision
-mkdir -p ~/.vmodules
-git clone https://github.com/vlang/ui ~/.vmodules/ui
-cd ~/.vmodules/ui
-git checkout 2f6fd14e67cf3da8cae1dff162493b762ffc8289
+`ui` does **not** need to be installed globally. `build.sh` resolves it from `v.mod.lock`
+into `.deps/` (git-ignored) and patches that copy, so `~/.vmodules` is never touched by a
+R2Box build.
+
+### 3. Build R2Box
+```bash
+git clone https://github.com/jeannesbryan/r2box.git
+cd r2box
+./build.sh 0.8.0     # production binary + AppImage
+./dist/R2Box-0.8.0-x86_64.AppImage
+```
+
+To produce just the binary, run the same three dependency steps by hand:
+```bash
+VMODULES="$PWD/.deps" v install --locked
+git -C .deps/ui apply patches/ui-0.5.3.patch
+VMODULES="$PWD/.deps" v -prod -o build/r2box main.v
 ```
 
 ### 3. Build R2Box
@@ -67,13 +100,13 @@ v -prod -o build/r2box main.v
 
 ## AppImage Packaging
 
-`build.sh` performs the whole packaging pipeline: it formats `main.v` (`v fmt -w`), builds the production binary, checks the dynamic libraries, assembles a fresh `AppDir` (binary, icon, `AppRun`, `.desktop`, `.DirIcon`), smoke-tests `AppRun`, and finally runs `appimagetool`.
-
+`build.sh` performs the whole packaging pipeline: it resolves the pinned `ui` into `.deps/`, checks the pinned revision and applies `patches/ui-0.5.3.patch` (fail-closed: a different
+revision or a hunk that does not apply aborts the build), formats `main.v` (`v fmt -w`), builds the production binary, checks the dynamic libraries, assembles a fresh `AppDir` (binary, icon, `AppRun`, `.desktop`, `.DirIcon`), smoke-tests `AppRun`, writes `BUILD-INFO.txt` with the V version, `ui` base revision, patch hashes and `ui` file hashes, and finally runs `appimagetool`.
 ```bash
-./build.sh 0.7.0          # version defaults to the release in the script
+./build.sh 0.8.0          # version defaults to the release in the script
 ```
 
-It requires `v` and `appimagetool` on `PATH` (or `appimagetool` in `~/.local/bin`) — both are set up by the steps above. The resulting image lands in `dist/R2Box-<version>-x86_64.AppImage`.
+It requires `v`, `git` and `appimagetool` on `PATH` (or `appimagetool` in `~/.local/bin`). The resulting image lands in `dist/R2Box-<version>-x86_64.AppImage`, with the provenance file beside it in `dist/BUILD-INFO-<version>.txt`.
 
 *(Note: The runtime AppImage does not bundle `xclip`, which must remain installed natively).*
 

@@ -1,0 +1,35 @@
+diff --git a/extra_draw.v b/extra_draw.v
+index b9532ae..9510e4b 100644
+--- a/extra_draw.v
++++ b/extra_draw.v
+@@ -314,7 +314,7 @@ pub fn create_texture(w int, h int, buf &u8) C.sg_image {
+ 
+ 	img_desc.data.subimage[0][0] = C.sg_range{
+ 		ptr:  buf
+-		size: usize(sz)
++		size: uint(sz)
+ 	}
+ 
+ 	sg_img := C.sg_make_image(&img_desc)
+@@ -347,7 +347,7 @@ pub fn update_text_texture(sg_img C.sg_image, w int, h int, buf &u8) {
+ 	mut tmp_sbc := C.sg_image_data{}
+ 	tmp_sbc.subimage[0][0] = C.sg_range{
+ 		ptr:  buf
+-		size: usize(sz)
++		size: uint(sz)
+ 	}
+ 	C.sg_update_image(sg_img, &tmp_sbc)
+ }
+diff --git a/ui.v b/ui.v
+index 54c441d..72fcc98 100644
+--- a/ui.v
++++ b/ui.v
+@@ -207,7 +207,7 @@ pub fn run(window &Window) {
+ 		gui.window = window // TODO: this can be removed since now in the window constructor
+ 		spawn gui.idle_loop()
+ 		if mut gui.dd is DrawDeviceContext {
+-			gui.dd.run()
++			gui.gg.run()
+ 		}
+ 		gui.closed = true
+ 

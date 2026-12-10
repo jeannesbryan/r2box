@@ -42,12 +42,18 @@ if [[ "$V_VERSION" != "$V_EXPECTED"* ]]; then
 fi
 
 APPIMAGETOOL=""
-if command -v appimagetool >/dev/null 2>&1; then
-  APPIMAGETOOL="$(command -v appimagetool)"
-elif [[ -x "$HOME/.local/bin/appimagetool" ]]; then
-  APPIMAGETOOL="$HOME/.local/bin/appimagetool"
-else
-  fail "appimagetool not found (expected on PATH or at ~/.local/bin/appimagetool)."
+# Search order: PATH, then a copy owned by this project's environment, then ~/.local/bin.
+# The copy under ~/.local/opt exists so a R2Box build does not depend on another project's tree.
+for candidate in "$(command -v appimagetool 2>/dev/null || true)" \
+                 "$HOME/.local/opt/appimagetool/appimagetool" \
+                 "$HOME/.local/bin/appimagetool"; do
+  if [[ -n "$candidate" && -x "$candidate" ]]; then
+    APPIMAGETOOL="$candidate"
+    break
+  fi
+done
+if [[ -z "$APPIMAGETOOL" ]]; then
+  fail "appimagetool not found (looked on PATH, ~/.local/opt/appimagetool/, ~/.local/bin/)."
 fi
 
 echo "==> Resolving pinned ui@${UI_BASE_COMMIT:0:8} into .deps (global ~/.vmodules is never touched)"
@@ -78,8 +84,15 @@ fi
 
 PATCH_SHA="$(sha256sum "$UI_PATCH" | cut -d' ' -f1)"
 
-echo "==> Formatting main.v"
-v fmt -w "$ROOT/main.v"
+echo "==> Verifying main.v is formatted (the release tree must match the commit)"
+# Deliberately does NOT reformat: an artifact built from a working tree that the build
+# itself rewrote is not tied to a commit. Formatting is the author's job, before committing.
+if ! v fmt -verify "$ROOT/main.v"; then
+  fail "main.v is not 'v fmt' clean. Run 'v fmt -w main.v' and commit that, then rebuild."
+fi
+if [[ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null || true)" ]]; then
+  echo "NOTE: working tree is dirty; BUILD-INFO will record the revision with a '+dirty' suffix." >&2
+fi
 
 echo "==> Building production binary against patched ui"
 mkdir -p "$BUILD_DIR" "$DIST_DIR"

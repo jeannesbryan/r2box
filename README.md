@@ -20,6 +20,8 @@ R2Box focuses on a small desktop workflow: connect, browse, upload, download, in
 **Current target:** Ubuntu-based Linux, x86_64, X11.
 R2Box may work elsewhere, but other distributions, architectures, Wayland sessions, and desktop environments are not currently claimed as supported targets.
 
+**glibc requirement:** the released binary needs **glibc 2.38 or newer** and bundles no shared libraries of its own. It runs on Ubuntu 24.04 and later; it will not start on Debian 12, Ubuntu 22.04 or anything older. This is inherited from the build host and has been true since 0.7.0.
+
 **Development environment is intentionally pinned:**
 *   **V:** 0.5.3 (Do not run `v up` if you want to reproduce the tested build).
 *   **V UI:** the `ui-old` branch at revision `4f9625ff995e539ee570f2523908f46b82a92582`. The `ui` module on the default branch of `github.com/vlang/ui` is a different, declarative framework and is not compatible with R2Box.
@@ -101,12 +103,12 @@ v -prod -o build/r2box main.v
 ## AppImage Packaging
 
 `build.sh` performs the whole packaging pipeline: it resolves the pinned `ui` into `.deps/`, checks the pinned revision and applies `patches/ui-0.5.3.patch` (fail-closed: a different
-revision or a hunk that does not apply aborts the build), formats `main.v` (`v fmt -w`), builds the production binary, checks the dynamic libraries, assembles a fresh `AppDir` (binary, icon, `AppRun`, `.desktop`, `.DirIcon`), smoke-tests `AppRun`, writes `BUILD-INFO.txt` with the V version, `ui` base revision, patch hashes and `ui` file hashes, and finally runs `appimagetool`.
+revision or a hunk that does not apply aborts the build), verifies `main.v` is already `v fmt` clean (`v fmt -verify`: the build never reformats the tree it is building, so the artifact stays tied to a commit), builds the production binary, checks the dynamic libraries, assembles a fresh `AppDir` (binary, icon, `AppRun`, `.desktop`, `.DirIcon`), smoke-tests `AppRun`, writes `BUILD-INFO.txt` with the V version, `ui` base revision, patch hashes and `ui` file hashes, and finally runs `appimagetool`.
 ```bash
 ./build.sh 0.8.0          # version defaults to the release in the script
 ```
 
-It requires `v`, `git` and `appimagetool` on `PATH` (or `appimagetool` in `~/.local/bin`). The resulting image lands in `dist/R2Box-<version>-x86_64.AppImage`, with the provenance file beside it in `dist/BUILD-INFO-<version>.txt`.
+It requires `v`, `git` and `appimagetool`. `appimagetool` is looked up on `PATH`, then at `~/.local/opt/appimagetool/appimagetool`, then at `~/.local/bin/appimagetool`. The resulting image lands in `dist/R2Box-<version>-x86_64.AppImage`, with the provenance file beside it in `dist/BUILD-INFO-<version>.txt`.
 
 *(Note: The runtime AppImage does not bundle `xclip`, which must remain installed natively).*
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-0.8.0}"
+VERSION="${1:-0.8.1}"
 ARCH="${ARCH:-x86_64}"
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 

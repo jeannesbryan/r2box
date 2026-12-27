@@ -4,7 +4,7 @@ import net.s3
 import os
 import ui
 
-const app_version = '0.8.0'
+const app_version = '0.8.1'
 const download_chunk_size = i64(5 * 1024 * 1024)
 const upload_chunk_size = i64(5 * 1024 * 1024)
 // copy_chunk_size bounds the memory a copy/move holds at once. It must stay at
@@ -244,6 +244,13 @@ mut:
 	// that refresh the list as their final step (copy, move, ...) set it so
 	// their result message survives the page summary that replaces it.
 	pending_status string
+	// overwrite_token stores the last write that found an existing remote
+	// object. Repeating the same action confirms the overwrite.
+	overwrite_token string
+	// connected_fingerprint is the endpoint/key/bucket used by the last
+	// successful Connect/Refresh. A change resets prefix and pagination so a
+	// continuation token from the previous bucket cannot leak into the next.
+	connected_fingerprint string
 
 	status       string
 	status_label &ui.Label = unsafe { nil }
@@ -590,6 +597,87 @@ fn object_size_text(bytes i64) string {
 	return '${bytes / gib}.${((bytes % gib) * 10) / gib} GiB (${bytes} bytes)'
 }
 
+fn compact_size_text(bytes i64) string {
+	if bytes < 1024 { return '${bytes} B' }
+	kib, mib, gib := i64(1024), i64(1024 * 1024), i64(1024 * 1024 * 1024)
+	if bytes < mib { return '${bytes / kib}.${((bytes % kib) * 10) / kib} KiB' }
+	if bytes < gib { return '${bytes / mib}.${((bytes % mib) * 10) / mib} MiB' }
+	return '${bytes / gib}.${((bytes % gib) * 10) / gib} GiB'
+}
+
+fn expand_xdg_dir_value(value string, home string) string {
+	dollar := '$'
+	mut out := value.replace(dollar + '{HOME}', home)
+	out = out.replace(dollar + 'HOME', home)
+	return out
+}
+
+fn endpoint_host(endpoint string) string {
+	mut ep := endpoint.trim_space()
+	if i := ep.index('://') {
+		ep = ep[i + 3..]
+	}
+	if j := ep.index('/') {
+		ep = ep[..j]
+	}
+	if ep.starts_with('[') {
+		if k := ep.index(']') {
+			return ep[1..k].to_lower()
+		}
+	}
+	if k := ep.index(':') {
+		ep = ep[..k]
+	}
+	return ep.to_lower()
+}
+
+fn endpoint_http_allowed(endpoint string) bool {
+	ep := endpoint.trim_space().to_lower()
+	if !ep.starts_with('http://') {
+		return true
+	}
+	host := endpoint_host(ep)
+	return host == 'localhost' || host == '127.0.0.1' || host == '::1' || host.starts_with('127.')
+}
+
+fn endpoint_is_placeholder(endpoint string) bool {
+	ep := endpoint.trim_space()
+	return ep.contains('<ACCOUNT_ID>') || (ep.contains('<') && ep.contains('>'))
+}
+
+fn connection_fingerprint(endpoint string, access_key string, secret_key string, bucket string) string {
+	return '${endpoint.trim_space()}\n${access_key.trim_space()}\n${secret_key.trim_space()}\n${bucket.trim_space()}'
+}
+
+fn expected_range_len(offset i64, end_offset i64) i64 {
+	return end_offset - offset + 1
+}
+
+fn range_body_matches(data_len int, offset i64, end_offset i64) bool {
+	return i64(data_len) == expected_range_len(offset, end_offset)
+}
+
+fn download_folder_from_requested(requested string) string {
+	current := requested.trim_space()
+	if current == '' {
+		return user_download_dir()
+	}
+	if os.is_dir(current) {
+		return current
+	}
+	parent := os.dir(current)
+	if parent != '' && os.is_dir(parent) {
+		return parent
+	}
+	return user_download_dir()
+}
+
+fn default_download_path_in(folder string, key string) string {
+	mut name := os.file_name(key)
+	if name == '' { name = 'r2box-download' }
+	return os.join_path(folder, name)
+}
+
 fn (mut app App) show_object_details_loading(key string) {
 	app.object_details_label.set_text('Object details\nLoading metadata...\nKey: ${key}')
 }
@@ -609,8 +697,7 @@ fn (mut app App) apply_object_details(event ObjectDetailsEvent) {
 }
 
 fn mib_text(bytes i64) string {
-	mib := i64(1024 * 1024)
-	return '${bytes / mib}.${((bytes % mib) * 10) / mib} MiB'
+	return compact_size_text(bytes)
 }
 
 fn progress_percent(downloaded i64, total i64) int {
@@ -676,7 +763,7 @@ fn (mut app App) stop_upload_queue_cancelled(next_index int, message string) {
 	}
 	app.upload_queue_label.set_text('Upload queue: cancelled — ${app.upload_completed} complete, ${remaining} remaining')
 	app.upload_progress_label.set_text('Upload: cancelled')
-	app.set_status(message)
+	app.pending_status = message
 	app.reset_pagination()
 	app.refresh_objects()
 }
@@ -702,8 +789,8 @@ fn (mut app App) cancel_upload_click(_ &ui.Button) {
 }
 
 fn (mut app App) retry_failed_uploads_click(_ &ui.Button) {
-	if app.upload_active || app.download_active {
-		app.set_status('Wait for the active transfer queue to finish before retrying uploads.')
+	if app.writes_blocked() {
+		app.set_status('Wait for the active transfer to finish before retrying uploads.')
 		return
 	}
 	if !app.validate_connection() { return }
@@ -723,10 +810,10 @@ fn (mut app App) retry_failed_uploads_click(_ &ui.Button) {
 			return
 		}
 		retry_queue << UploadJob{
-			endpoint:   app.endpoint.trim_space()
-			access_key: app.access_key.trim_space()
-			secret_key: app.secret_key
-			bucket:     app.bucket.trim_space()
+			endpoint:   old_job.endpoint
+			access_key: old_job.access_key
+			secret_key: old_job.secret_key
+			bucket:     old_job.bucket
 			key:        old_job.key
 			local_path: old_job.local_path
 			total:      i64(stat_local.size)
@@ -734,6 +821,14 @@ fn (mut app App) retry_failed_uploads_click(_ &ui.Button) {
 	}
 	if retry_queue.len == 0 {
 		app.set_status('No failed uploads are available to retry.')
+		return
+	}
+	mut retry_keys := []string{cap: retry_queue.len}
+	for job in retry_queue {
+		retry_keys << job.key
+	}
+	if !app.confirm_remote_overwrite_with(client_from_upload_job(retry_queue[0]),
+		'retry-upload:${retry_keys.join('|')}', retry_keys) {
 		return
 	}
 	app.upload_queue = retry_queue
@@ -786,15 +881,15 @@ fn (mut app App) finish_upload_queue() {
 	app.upload_path_box.set_text('')
 	app.object_key_box.set_text('')
 	app.reset_pagination()
-	app.refresh_objects()
 	if app.upload_failed == 0 {
 		app.upload_progress.val = 100
 		app.upload_progress_label.set_text('Upload: queue complete')
-		app.set_status('Upload queue complete: ${app.upload_completed}/${total} uploaded.')
+		app.pending_status = 'Upload queue complete: ${app.upload_completed}/${total} uploaded.'
 	} else {
 		app.upload_progress_label.set_text('Upload: queue finished with ${app.upload_failed} failure(s)')
-		app.set_status('Upload queue finished: ${app.upload_completed} complete, ${app.upload_failed} failed. Retry failed is available.')
+		app.pending_status = 'Upload queue finished: ${app.upload_completed} complete, ${app.upload_failed} failed. Retry failed is available.'
 	}
+	app.refresh_objects()
 }
 
 fn (mut app App) apply_upload_event(event UploadEvent) {
@@ -920,12 +1015,8 @@ fn (mut app App) stage_download(key string, requested_destination string) bool {
 }
 
 fn (mut app App) add_download_click(_ &ui.Button) {
-	if app.download_active {
-		app.set_status('Cannot add items while the download queue is running.')
-		return
-	}
-	if app.upload_active {
-		app.set_status('Wait for the upload queue to finish before staging downloads.')
+	if app.writes_blocked() {
+		app.set_status('Wait for the active transfer to finish before staging downloads.')
 		return
 	}
 	if !app.validate_connection() { return }
@@ -1023,8 +1114,8 @@ fn (mut app App) cancel_download_click(_ &ui.Button) {
 }
 
 fn (mut app App) retry_failed_downloads_click(_ &ui.Button) {
-	if app.download_active || app.upload_active {
-		app.set_status('Wait for the active transfer queue to finish before retrying downloads.')
+	if app.writes_blocked() {
+		app.set_status('Wait for the active transfer to finish before retrying downloads.')
 		return
 	}
 	if !app.validate_connection() { return }
@@ -1041,10 +1132,10 @@ fn (mut app App) retry_failed_downloads_click(_ &ui.Button) {
 			return
 		}
 		retry_queue << DownloadJob{
-			endpoint:     app.endpoint.trim_space()
-			access_key:   app.access_key.trim_space()
-			secret_key:   app.secret_key
-			bucket:       app.bucket.trim_space()
+			endpoint:     old_job.endpoint
+			access_key:   old_job.access_key
+			secret_key:   old_job.secret_key
+			bucket:       old_job.bucket
 			key:          old_job.key
 			destination:  old_job.destination
 			partial_path: '${old_job.destination}.part'
@@ -1484,7 +1575,7 @@ fn (mut app App) prepare_upload_file(path string, source string) bool {
 }
 
 fn (mut app App) files_dropped(_ &ui.Window, _ ui.MouseEvent) {
-	if app.upload_active || app.download_active {
+	if app.writes_blocked() {
 		app.set_status('Wait for the active transfer to finish before dropping files.')
 		return
 	}
@@ -1499,6 +1590,9 @@ fn (mut app App) files_dropped(_ &ui.Window, _ ui.MouseEvent) {
 		paths << ui.get_dropped_file_path(i)
 	}
 	app.stage_upload_files(paths, 'Dropped files')
+	if count >= 16 {
+		app.set_status('${app.status} Drop is limited to 16 files; extra files were ignored.')
+	}
 }
 
 fn (mut app App) browse_upload_click(_ &ui.Button) {
@@ -1650,10 +1744,54 @@ fn (app &App) new_s3_client() s3.Client {
 	return s3.new_client(s3.Credentials{
 		endpoint:          app.endpoint.trim_space()
 		access_key_id:     app.access_key.trim_space()
-		secret_access_key: app.secret_key
-		region:            'auto'
+		secret_access_key: app.secret_key.trim_space()
 		bucket:            app.bucket.trim_space()
 	})
+}
+
+fn (app &App) writes_blocked() bool {
+	return app.upload_active || app.download_active || app.copy_active
+}
+
+fn (app &App) current_fingerprint() string {
+	return connection_fingerprint(app.endpoint, app.access_key, app.secret_key, app.bucket)
+}
+
+fn client_from_upload_job(job UploadJob) s3.Client {
+	return s3.new_client(s3.Credentials{
+		endpoint:          job.endpoint
+		access_key_id:     job.access_key
+		secret_access_key: job.secret_key
+		bucket:            job.bucket
+	})
+}
+
+fn (mut app App) confirm_remote_overwrite(token string, keys []string) bool {
+	return app.confirm_remote_overwrite_with(app.new_s3_client(), token, keys)
+}
+
+fn (mut app App) confirm_remote_overwrite_with(client s3.Client, token string, keys []string) bool {
+	mut existing := []string{}
+	for key in keys {
+		exists := client.exists(key) or {
+			app.set_status('Cannot check whether ${key} already exists: ${err.msg()}')
+			return false
+		}
+		if exists {
+			existing << key
+		}
+	}
+	if existing.len == 0 {
+		app.overwrite_token = ''
+		return true
+	}
+	if app.overwrite_token == token {
+		app.overwrite_token = ''
+		return true
+	}
+	app.overwrite_token = token
+	app.set_status('Remote object already exists: ${existing.join(', ')}. Repeat the same action to overwrite.')
+	return false
 }
 
 fn (mut app App) validate_connection() bool {
@@ -1661,11 +1799,19 @@ fn (mut app App) validate_connection() bool {
 		app.set_status('Error: endpoint is empty.')
 		return false
 	}
+	if endpoint_is_placeholder(app.endpoint) {
+		app.set_status('Error: replace the endpoint placeholder with your real S3/R2 URL.')
+		return false
+	}
+	if !endpoint_http_allowed(app.endpoint) {
+		app.set_status('Error: http:// endpoints are allowed only for localhost. Use https:// for remote storage.')
+		return false
+	}
 	if app.access_key.trim_space() == '' {
 		app.set_status('Error: Access Key ID is empty.')
 		return false
 	}
-	if app.secret_key == '' {
+	if app.secret_key.trim_space() == '' {
 		app.set_status('Error: Secret Access Key is empty.')
 		return false
 	}
@@ -1696,7 +1842,7 @@ fn user_download_dir() string {
 			if value.starts_with('"') && value.ends_with('"') && value.len >= 2 {
 				value = value[1..value.len - 1]
 			}
-			value = value.replace('$HOME', home)
+			value = expand_xdg_dir_value(value, home)
 			if os.is_dir(value) { return value }
 		}
 	}
@@ -1706,13 +1852,12 @@ fn user_download_dir() string {
 }
 
 fn default_download_path(key string) string {
-	mut name := os.file_name(key)
-	if name == '' { name = 'r2box-download' }
-	return os.join_path(user_download_dir(), name)
+	return default_download_path_in(user_download_dir(), key)
 }
 
 fn (mut app App) set_download_path_for_key(key string) {
-	path := default_download_path(key)
+	folder := download_folder_from_requested(app.download_to)
+	path := default_download_path_in(folder, key)
 	app.download_to_box.set_text(path)
 	app.download_to_box.cursor_pos = path.runes().len
 	app.download_to_box.insert('')
@@ -1913,7 +2058,7 @@ fn (mut app App) object_selected(list &ui.ListBox) {
 		job := ObjectDetailsJob{
 			endpoint:   app.endpoint.trim_space()
 			access_key: app.access_key.trim_space()
-			secret_key: app.secret_key
+			secret_key: app.secret_key.trim_space()
 			bucket:     app.bucket.trim_space()
 			key:        key
 			cancel:     app.object_details_cancel
@@ -1923,6 +2068,17 @@ fn (mut app App) object_selected(list &ui.ListBox) {
 }
 
 fn (mut app App) refresh_click(_ &ui.Button) {
+	if !app.validate_connection() { return }
+	fingerprint := app.current_fingerprint()
+	if app.connected_fingerprint != '' && app.connected_fingerprint != fingerprint {
+		app.current_prefix = ''
+		app.filter_box.set_text('')
+		app.object_key_box.set_text('')
+		app.object_details_label.set_text('Object details\nSelect an object to view details.')
+		app.reset_pagination()
+		app.update_path_label()
+	}
+	app.connected_fingerprint = fingerprint
 	app.refresh_objects()
 }
 
@@ -1945,7 +2101,7 @@ fn (mut app App) refresh_objects() {
 	job := ListJob{
 		endpoint:   app.endpoint.trim_space()
 		access_key: app.access_key.trim_space()
-		secret_key: app.secret_key
+		secret_key: app.secret_key.trim_space()
 		bucket:     app.bucket.trim_space()
 		prefix:     app.current_prefix
 		token:      app.current_page_token()
@@ -1959,7 +2115,6 @@ fn list_worker(job ListJob, events chan ListEvent) {
 		endpoint:          job.endpoint
 		access_key_id:     job.access_key
 		secret_access_key: job.secret_key
-		region:            'auto'
 		bucket:            job.bucket
 	})
 	result := client.list(s3.ListOptions{
@@ -2011,7 +2166,12 @@ fn (mut app App) apply_list_event(event ListEvent) {
 	}
 	app.list_in_flight = false
 	if event.error_message != '' {
-		app.set_status('R2 error: ${event.error_message}')
+		if app.pending_status != '' {
+			app.set_status('${app.pending_status} Listing failed: ${event.error_message}')
+			app.pending_status = ''
+		} else {
+			app.set_status('R2 error: ${event.error_message}')
+		}
 		return
 	}
 	app.next_page_token = event.next_token
@@ -2033,7 +2193,6 @@ fn object_details_worker(job ObjectDetailsJob, events chan ObjectDetailsEvent) {
 		endpoint:          job.endpoint
 		access_key_id:     job.access_key
 		secret_access_key: job.secret_key
-		region:            'auto'
 		bucket:            job.bucket
 	})
 	if cancel_requested(job.cancel) { return }
@@ -2059,7 +2218,6 @@ fn upload_worker(job UploadJob, events chan UploadEvent, cancel chan bool) {
 		endpoint:          job.endpoint
 		access_key_id:     job.access_key
 		secret_access_key: job.secret_key
-		region:            'auto'
 		bucket:            job.bucket
 	})
 	if cancel_requested(cancel) {
@@ -2227,8 +2385,8 @@ fn (mut app App) upload_click(_ &ui.Button) {
 		app.set_status('An upload queue is already running.')
 		return
 	}
-	if app.download_active {
-		app.set_status('Wait for the current download to finish before uploading.')
+	if app.writes_blocked() {
+		app.set_status('Wait for the active transfer to finish before uploading.')
 		return
 	}
 	if !app.validate_connection() { return }
@@ -2282,12 +2440,16 @@ fn (mut app App) upload_click(_ &ui.Button) {
 		app.upload_queue << UploadJob{
 			endpoint:   app.endpoint.trim_space()
 			access_key: app.access_key.trim_space()
-			secret_key: app.secret_key
+			secret_key: app.secret_key.trim_space()
 			bucket:     app.bucket.trim_space()
 			key:        key
 			local_path: path
 			total:      i64(stat_local.size)
 		}
+	}
+	if !app.confirm_remote_overwrite('upload:${target_keys.join('|')}', target_keys) {
+		app.upload_queue.clear()
+		return
 	}
 	first_job := app.upload_queue[0]
 	app.upload_path_box.set_text(first_job.local_path)
@@ -2302,12 +2464,33 @@ fn (mut app App) upload_click(_ &ui.Button) {
 	app.start_current_upload_job()
 }
 
+fn discard_partial(path string) {
+	if os.exists(path) {
+		os.rm(path) or {}
+	}
+}
+
+fn finish_partial_download(job DownloadJob, expected i64) string {
+	stat_part := os.stat(job.partial_path) or {
+		discard_partial(job.partial_path)
+		return 'Cannot stat partial file: ${err.msg()}'
+	}
+	if i64(stat_part.size) != expected {
+		discard_partial(job.partial_path)
+		return 'Downloaded size ${stat_part.size} does not match expected ${expected} bytes'
+	}
+	os.mv(job.partial_path, job.destination) or {
+		discard_partial(job.partial_path)
+		return 'Rename error: ${err.msg()}'
+	}
+	return ''
+}
+
 fn download_worker(job DownloadJob, events chan DownloadEvent, cancel chan bool) {
 	client := s3.new_client(s3.Credentials{
 		endpoint:          job.endpoint
 		access_key_id:     job.access_key
 		secret_access_key: job.secret_key
-		region:            'auto'
 		bucket:            job.bucket
 	})
 	if cancel_requested(cancel) {
@@ -2344,14 +2527,39 @@ fn download_worker(job DownloadJob, events chan DownloadEvent, cancel chan bool)
 		}
 		return
 	}
+	// A missing Content-Length is reported as size 0 by net.s3. Fetch the
+	// body so a real object is not saved as an empty file.
 	if meta.size == 0 {
-		file.close()
-		os.mv(job.partial_path, job.destination) or {
+		data := client.get(job.key, s3.GetOptions{}) or {
+			file.close()
+			discard_partial(job.partial_path)
 			events <- DownloadEvent{
 				kind:        .failed
 				key:         job.key
 				destination: job.destination
-				message:     'Rename error: ${err.msg()}'
+				message:     'Get error: ${err.msg()}'
+			}
+			return
+		}
+		write_all(mut file, data) or {
+			file.close()
+			discard_partial(job.partial_path)
+			events <- DownloadEvent{
+				kind:        .failed
+				key:         job.key
+				destination: job.destination
+				message:     'Write error: ${err.msg()}'
+			}
+			return
+		}
+		file.close()
+		finish_error := finish_partial_download(job, i64(data.len))
+		if finish_error != '' {
+			events <- DownloadEvent{
+				kind:        .failed
+				key:         job.key
+				destination: job.destination
+				message:     finish_error
 			}
 			return
 		}
@@ -2359,7 +2567,8 @@ fn download_worker(job DownloadJob, events chan DownloadEvent, cancel chan bool)
 			kind:        .completed
 			key:         job.key
 			destination: job.destination
-			total:       0
+			downloaded:  i64(data.len)
+			total:       i64(data.len)
 		}
 		return
 	}
@@ -2383,6 +2592,7 @@ fn download_worker(job DownloadJob, events chan DownloadEvent, cancel chan bool)
 		}
 		data := client.get(job.key, s3.GetOptions{ range: 'bytes=${offset}-${end_offset}' }) or {
 			file.close()
+			discard_partial(job.partial_path)
 			events <- DownloadEvent{
 				kind:        .failed
 				key:         job.key
@@ -2391,8 +2601,20 @@ fn download_worker(job DownloadJob, events chan DownloadEvent, cancel chan bool)
 			}
 			return
 		}
+		if !range_body_matches(data.len, offset, end_offset) {
+			file.close()
+			discard_partial(job.partial_path)
+			events <- DownloadEvent{
+				kind:        .failed
+				key:         job.key
+				destination: job.destination
+				message:     'Range error: asked for ${expected_range_len(offset, end_offset)} bytes at offset ${offset}, got ${data.len}'
+			}
+			return
+		}
 		write_all(mut file, data) or {
 			file.close()
+			discard_partial(job.partial_path)
 			events <- DownloadEvent{
 				kind:        .failed
 				key:         job.key
@@ -2411,12 +2633,13 @@ fn download_worker(job DownloadJob, events chan DownloadEvent, cancel chan bool)
 		}
 	}
 	file.close()
-	os.mv(job.partial_path, job.destination) or {
+	finish_error := finish_partial_download(job, meta.size)
+	if finish_error != '' {
 		events <- DownloadEvent{
 			kind:        .failed
 			key:         job.key
 			destination: job.destination
-			message:     'Rename error: ${err.msg()}'
+			message:     finish_error
 		}
 		return
 	}
@@ -2443,8 +2666,8 @@ fn (mut app App) download_click(_ &ui.Button) {
 		app.set_status('A download queue is already running.')
 		return
 	}
-	if app.upload_active {
-		app.set_status('Wait for the current upload queue to finish before downloading.')
+	if app.writes_blocked() {
+		app.set_status('Wait for the active transfer to finish before downloading.')
 		return
 	}
 	if !app.validate_connection() { return }
@@ -2461,7 +2684,7 @@ fn (mut app App) download_click(_ &ui.Button) {
 		app.download_queue << DownloadJob{
 			endpoint:     app.endpoint.trim_space()
 			access_key:   app.access_key.trim_space()
-			secret_key:   app.secret_key
+			secret_key:   app.secret_key.trim_space()
 			bucket:       app.bucket.trim_space()
 			key:          item.key
 			destination:  item.destination
@@ -2503,8 +2726,12 @@ fn (mut app App) dispatch_copy(delete_source bool) {
 		app.set_status('Error: source and target are identical.')
 		return
 	}
-	if app.copy_active {
-		app.set_status('A copy/move is already in progress.')
+	if app.writes_blocked() {
+		app.set_status('Wait for the active transfer to finish before copying or moving.')
+		return
+	}
+	token := if delete_source { 'move:${src}->${dst}' } else { 'copy:${src}->${dst}' }
+	if !app.confirm_remote_overwrite(token, [dst]) {
 		return
 	}
 
@@ -2517,7 +2744,7 @@ fn (mut app App) dispatch_copy(delete_source bool) {
 	job := CopyJob{
 		endpoint:      app.endpoint.trim_space()
 		access_key:    app.access_key.trim_space()
-		secret_key:    app.secret_key
+		secret_key:    app.secret_key.trim_space()
 		bucket:        app.bucket.trim_space()
 		src_key:       src
 		dst_key:       dst
@@ -2602,7 +2829,6 @@ fn copy_worker(job CopyJob, events chan CopyEvent) {
 		endpoint:          job.endpoint
 		access_key_id:     job.access_key
 		secret_access_key: job.secret_key
-		region:            'auto'
 		bucket:            job.bucket
 	})
 	meta := client.stat(job.src_key) or {
@@ -2701,6 +2927,10 @@ fn (mut app App) apply_copy_event(event CopyEvent) {
 }
 
 fn (mut app App) delete_click(_ &ui.Button) {
+	if app.writes_blocked() {
+		app.set_status('Wait for the active transfer to finish before deleting.')
+		return
+	}
 	if !app.validate_connection() { return }
 	key := app.object_key.trim_space()
 	if key == '' {

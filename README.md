@@ -13,7 +13,7 @@ R2Box focuses on a small desktop workflow: connect, browse, upload, download, in
 *   **Connection & Browser:** Cloudflare R2 / S3-compatible endpoint support, prefix/folder-style navigation, local filtering, S3 continuation-token pagination, and detailed object metadata inspection.
 *   **Upload:** Internal local file picker, drag-and-drop support, multi-file staging, sequential background upload worker, multipart uploads for larger files, queue cancellation, and failed upload retries.
 *   **Download:** XDG-aware Downloads directory integration, range/chunk downloads (5 MiB chunks), background worker, `.part` temporary files preventing silent overwrites, queue cancellation, and retries.
-*   **Safety:** Deletion requires typing `DELETE`. Cancelled downloads retain their `.part` files if data was written. Only one transfer queue is active at a time to keep memory and connection usage predictable.
+*   **Safety:** Deletion requires typing `DELETE`. Upload, copy, and move refuse to replace an existing remote object until the same action is repeated. Cancelled downloads retain their `.part` files if data was written. Failed downloads remove the `.part` file. Only one transfer (upload, download, copy, move, or delete) is active at a time.
 
 ## Platform & Toolchain
 
@@ -80,8 +80,8 @@ R2Box build.
 ```bash
 git clone https://github.com/jeannesbryan/r2box.git
 cd r2box
-./build.sh 0.8.0     # production binary + AppImage
-./dist/R2Box-0.8.0-x86_64.AppImage
+./build.sh 0.8.1     # production binary + AppImage
+./dist/R2Box-0.8.1-x86_64.AppImage
 ```
 
 To produce just the binary, run the same three dependency steps by hand:
@@ -91,21 +91,12 @@ git -C .deps/ui apply patches/ui-0.5.3.patch
 VMODULES="$PWD/.deps" v -prod -o build/r2box main.v
 ```
 
-### 3. Build R2Box
-```bash
-git clone https://github.com/jeannesbryan/r2box.git
-cd r2box
-mkdir -p build
-v -prod -o build/r2box main.v
-./build/r2box
-```
-
 ## AppImage Packaging
 
 `build.sh` performs the whole packaging pipeline: it resolves the pinned `ui` into `.deps/`, checks the pinned revision and applies `patches/ui-0.5.3.patch` (fail-closed: a different
 revision or a hunk that does not apply aborts the build), verifies `main.v` is already `v fmt` clean (`v fmt -verify`: the build never reformats the tree it is building, so the artifact stays tied to a commit), builds the production binary, checks the dynamic libraries, assembles a fresh `AppDir` (binary, icon, `AppRun`, `.desktop`, `.DirIcon`), smoke-tests `AppRun`, writes `BUILD-INFO.txt` with the V version, `ui` base revision, patch hashes and `ui` file hashes, and finally runs `appimagetool`.
 ```bash
-./build.sh 0.8.0          # version defaults to the release in the script
+./build.sh 0.8.1          # version defaults to the release in the script
 ```
 
 It requires `v`, `git` and `appimagetool`. `appimagetool` is looked up on `PATH`, then at `~/.local/opt/appimagetool/appimagetool`, then at `~/.local/bin/appimagetool`. The resulting image lands in `dist/R2Box-<version>-x86_64.AppImage`, with the provenance file beside it in `dist/BUILD-INFO-<version>.txt`.
@@ -118,7 +109,9 @@ It requires `v`, `git` and `appimagetool`. `appimagetool` is looked up on `PATH`
 *   Failed/retry state is not persisted across application restarts.
 *   Cancel cannot interrupt an HTTP request at an arbitrary instruction; it takes effect at cooperative checkpoints.
 *   Copy/move stream in bounded 5 MiB chunks through a multipart upload, so they are no longer limited by available RAM; they still have no Cancel button and no progress bar (progress is reported in the status line).
-*   Delete is still performed synchronously on the UI thread, so a very slow network can briefly freeze the window during a delete.
+*   Delete, and the existence checks that guard overwrite, still run on the UI thread, so a very slow network can briefly freeze the window.
+*   HTTP (`http://`) endpoints are accepted only for localhost. Remote storage must use HTTPS.
+*   Changing endpoint, keys, or bucket and clicking Connect / Refresh resets folder prefix and pagination.
 *   Listing a bucket happens in the background; if it fails, the previously loaded page stays on screen and the error is reported in the status line.
 *   Presigned URL generation is not currently exposed in the UI.
 
